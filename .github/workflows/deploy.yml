@@ -15,49 +15,52 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Deploy to cPanel via SSH
-        uses: appleboy/ssh-action@v1.2.2
+      - name: Pull and Deploy via cPanel API
         env:
+          CPANEL_HOST: ${{ secrets.CPANEL_HOST }}
+          CPANEL_USER: ${{ secrets.CPANEL_USER }}
+          CPANEL_API_TOKEN: ${{ secrets.CPANEL_API_TOKEN }}
           APP_ROOT: ${{ secrets.APP_ROOT }}
-          NODE_VENV_ACTIVATE: ${{ secrets.NODE_VENV_ACTIVATE }}
-        with:
-          host: ${{ secrets.SSH_HOST }}
-          username: ${{ secrets.SSH_USER }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          passphrase: ${{ secrets.SSH_PASSPHRASE }}
-          port: ${{ secrets.SSH_PORT || 22 }}
-          envs: APP_ROOT,NODE_VENV_ACTIVATE
-          script: |
-            set -euo pipefail
+        run: |
+          set -euo pipefail
 
-            if [ -z "${APP_ROOT:-}" ] || [ -z "${NODE_VENV_ACTIVATE:-}" ]; then
-              echo "ERROR: APP_ROOT and NODE_VENV_ACTIVATE secrets must be set."
-              exit 1
-            fi
+          if [ -z "${CPANEL_HOST:-}" ] || [ -z "${CPANEL_USER:-}" ] || [ -z "${CPANEL_API_TOKEN:-}" ] || [ -z "${APP_ROOT:-}" ]; then
+            echo "ERROR: CPANEL_HOST, CPANEL_USER, CPANEL_API_TOKEN, and APP_ROOT secrets must all be set."
+            exit 1
+          fi
 
-            echo "==> Navigating to $APP_ROOT"
-            cd "$APP_ROOT"
+          # Normalize CPANEL_HOST in case https:// or :2083 was included
+          HOST="${CPANEL_HOST#https://}"
+          HOST="${HOST#http://}"
+          HOST="${HOST%%/*}"
+          HOST="${HOST%%:*}"
 
-            echo "==> Pulling latest changes from main"
-            git pull origin main
+          BASE_URL="https://${HOST}:2083/execute"
+          AUTH_HEADER="Authorization: cpanel ${CPANEL_USER}:${CPANEL_API_TOKEN}"
 
-            echo "==> Activating Node.js virtual environment"
-            VENV_PATH="${NODE_VENV_ACTIVATE#source }"
-            # shellcheck disable=SC1090
-            source "$VENV_PATH"
+          echo "==> Pulling latest changes on cPanel (VersionControl/update)"
+          UPDATE_RES=$(curl -sS --fail-with-body --get \
+            -H "$AUTH_HEADER" \
+            --data-urlencode "repository_root=${APP_ROOT}" \
+            --data-urlencode "branch=main" \
+            "${BASE_URL}/VersionControl/update")
 
-            echo "==> Node $(node -v) | npm $(npm -v)"
+          echo "$UPDATE_RES" | jq .
+          if [ "$(echo "$UPDATE_RES" | jq -r '.status')" != "1" ]; then
+            echo "ERROR: cPanel git pull failed."
+            exit 1
+          fi
 
-            echo "==> Installing dependencies"
-            # Use npm install (not npm ci) to preserve cPanel's node_modules symlink
-            npm install --no-audit --no-fund
+          echo "==> Triggering .cpanel.yml deployment (VersionControlDeployment/create)"
+          DEPLOY_RES=$(curl -sS --fail-with-body --get \
+            -H "$AUTH_HEADER" \
+            --data-urlencode "repository_root=${APP_ROOT}" \
+            "${BASE_URL}/VersionControlDeployment/create")
 
-            echo "==> Building Next.js app"
-            npm run build
+          echo "$DEPLOY_RES" | jq .
+          if [ "$(echo "$DEPLOY_RES" | jq -r '.status')" != "1" ]; then
+            echo "ERROR: cPanel deployment trigger failed."
+            exit 1
+          fi
 
-            echo "==> Restarting cPanel Node.js app (Passenger)"
-            mkdir -p tmp
-            touch tmp/restart.txt
-
-            echo "==> Deployment complete!"
-
+          echo "==> Deployment queued on cPanel! Check cPanel -> Git Version Control -> Manage -> Pull or Deploy for logs."
