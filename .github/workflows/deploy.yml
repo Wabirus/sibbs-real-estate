@@ -1,0 +1,62 @@
+name: Deploy to cPanel
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-cpanel
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Deploy to cPanel via SSH
+        uses: appleboy/ssh-action@v1.2.2
+        env:
+          APP_ROOT: ${{ secrets.APP_ROOT }}
+          NODE_VENV_ACTIVATE: ${{ secrets.NODE_VENV_ACTIVATE }}
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          port: ${{ secrets.SSH_PORT || 22 }}
+          envs: APP_ROOT,NODE_VENV_ACTIVATE
+          script: |
+            set -euo pipefail
+
+            if [ -z "${APP_ROOT:-}" ] || [ -z "${NODE_VENV_ACTIVATE:-}" ]; then
+              echo "ERROR: APP_ROOT and NODE_VENV_ACTIVATE secrets must be set."
+              exit 1
+            fi
+
+            echo "==> Navigating to $APP_ROOT"
+            cd "$APP_ROOT"
+
+            echo "==> Pulling latest changes from main"
+            git pull origin main
+
+            echo "==> Activating Node.js virtual environment"
+            VENV_PATH="${NODE_VENV_ACTIVATE#source }"
+            # shellcheck disable=SC1090
+            source "$VENV_PATH"
+
+            echo "==> Node $(node -v) | npm $(npm -v)"
+
+            echo "==> Installing dependencies"
+            # Use npm install (not npm ci) to preserve cPanel's node_modules symlink
+            npm install --no-audit --no-fund
+
+            echo "==> Building Next.js app"
+            npm run build
+
+            echo "==> Restarting cPanel Node.js app (Passenger)"
+            mkdir -p tmp
+            touch tmp/restart.txt
+
+            echo "==> Deployment complete!"
+
